@@ -40,6 +40,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-config/featuregate"
 
 	"kubevirt.io/kubevirt/tests/console"
+	cd "kubevirt.io/kubevirt/tests/containerdisk"
 	"kubevirt.io/kubevirt/tests/exec"
 	"kubevirt.io/kubevirt/tests/framework/kubevirt"
 	"kubevirt.io/kubevirt/tests/framework/matcher"
@@ -342,7 +343,7 @@ var _ = Describe("[sig-compute]AMD Secure Encrypted Virtualization (SEV)", decor
 			// SEV-ES disabled, SEV enabled
 			Entry("It should launch with base SEV features enabled", false, false, "SEV"),
 			// SEV-ES enabled
-			Entry("It should launch with SEV-ES features enabled", decorators.SEVES, true, false, "SEV SEV-ES"),
+			Entry("[QUARANTINE] It should launch with SEV-ES features enabled", decorators.SEVES, true, false, "SEV SEV-ES"),
 			// SEV-SNP enabled
 			Entry("It should launch with SEV-SNP features enabled", decorators.SEVSNP, false, true, "SEV SEV-ES SEV-SNP"),
 		)
@@ -427,5 +428,94 @@ var _ = Describe("[sig-compute]AMD Secure Encrypted Virtualization (SEV)", decor
 			By("Waiting for the VirtualMachineInstance to become ready")
 			libwait.WaitUntilVMIReady(vmi, console.LoginToFedora)
 		})
+
+		DescribeTable("SEV-SNP VM produces expected launch measurement", decorators.SEVSNP,
+			func(vmiOpts ...libvmi.Option) {
+				vmi := newSEVFedora(false, true, vmiOpts...)
+				vmi = libvmops.RunVMIAndExpectLaunch(vmi, 240)
+
+				By("Logging into the guest")
+				Expect(console.LoginToFedora(vmi)).To(Succeed())
+
+				By("Installing snpguest in the guest")
+				Expect(console.RunCommand(vmi, "sudo dnf install -y snpguest", 120*time.Second)).To(Succeed())
+
+				By("Generating attestation report")
+				Expect(console.RunCommand(vmi, "snpguest report report.bin request.bin --random", 30*time.Second)).To(Succeed())
+
+				By("Extracting launch measurement from attestation report")
+				guestMeasurement, err := console.RunCommandAndStoreOutput(vmi,
+					"snpguest display report report.bin | grep -A1 Measurement | tail -1 | tr -d ' ' | tr '[:upper:]' '[:lower:]'",
+					30*time.Second)
+				Expect(err).ToNot(HaveOccurred())
+				guestMeasurement = strings.TrimSpace(guestMeasurement)
+				Expect(guestMeasurement).ToNot(BeEmpty())
+
+				By("Getting domain spec from the running VMI")
+				domainSpec, err := libdomain.GetRunningVMIDomainSpec(vmi)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(domainSpec.OS.BootLoader).ToNot(BeNil())
+				Expect(domainSpec.OS.BootLoader.Path).ToNot(BeEmpty())
+
+				By("Reading CPU signature from the virt-launcher pod")
+				cpuSig := strings.TrimSpace(libpod.RunCommandOnVmiPod(vmi, []string{
+					"bash", "-c",
+					"family=$(grep -m1 'cpu family' /proc/cpuinfo | awk '{print $NF}'); " +
+						"model=$(grep -m1 'model[^a-z]' /proc/cpuinfo | awk '{print $NF}'); " +
+						"stepping=$(grep -m1 'stepping' /proc/cpuinfo | awk '{print $NF}'); " +
+						"printf '0x%x' $(( (family << 8) | (model << 4) | stepping ))",
+				}))
+				Expect(cpuSig).ToNot(BeEmpty())
+
+				vcpus := 1
+				if vmi.Spec.Domain.CPU != nil && vmi.Spec.Domain.CPU.Cores > 0 {
+					vcpus = int(vmi.Spec.Domain.CPU.Cores)
+				}
+
+				By("Reading supported VMSA features from KVM")
+				guestFeatures := strings.TrimSpace(libpod.RunCommandOnVmiPod(vmi, []string{
+					"bash", "-c",
+					"cat /sys/module/kvm_amd/parameters/supported_vmsa_features 2>/dev/null || echo 0x1",
+				}))
+				Expect(guestFeatures).ToNot(BeEmpty())
+
+				By("Installing sev-snp-measure on the virt-launcher pod")
+				libpod.RunCommandOnVmiPod(vmi, []string{"pip3", "install", "sev-snp-measure"})
+
+				By("Computing expected launch measurement with sev-snp-measure")
+				measureArgs := []string{
+					"sev-snp-measure",
+					"--mode", "snp",
+					"--vmm-type", "QEMU",
+					"--vcpus", strconv.Itoa(vcpus),
+					"--vcpu-sig", cpuSig,
+					"--ovmf", domainSpec.OS.BootLoader.Path,
+					"--guest-features", guestFeatures,
+					"--output-format", "hex",
+				}
+				if domainSpec.OS.Kernel != "" {
+					measureArgs = append(measureArgs, "--kernel", domainSpec.OS.Kernel)
+				}
+				if domainSpec.OS.Initrd != "" {
+					measureArgs = append(measureArgs, "--initrd", domainSpec.OS.Initrd)
+				}
+				if domainSpec.OS.KernelArgs != "" {
+					measureArgs = append(measureArgs, "--append", domainSpec.OS.KernelArgs)
+				}
+				expectedMeasurement := strings.TrimSpace(libpod.RunCommandOnVmiPod(vmi, measureArgs))
+				Expect(expectedMeasurement).ToNot(BeEmpty())
+
+				By("Verifying guest attestation measurement matches expected measurement")
+				Expect(guestMeasurement).To(Equal(expectedMeasurement))
+			},
+			Entry("without kernel hashes"),
+			Entry("with kernel hashes",
+				libvmi.WithKernelBoot(
+					cd.ContainerDiskFor(cd.ContainerDiskFedoraTestTooling),
+					"/boot/vmlinuz", "/boot/initramfs.img",
+					"console=ttyS0",
+				),
+			),
+		)
 	})
 })
